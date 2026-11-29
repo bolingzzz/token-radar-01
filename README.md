@@ -1,0 +1,44 @@
+# Token Radar
+
+A token launch radar for the make.fun `token-radar-01` bounty. It reads a sealed
+DefiLlama snapshot of every protocol, ranks the ones that record no token by what
+a launch would be worth, and writes a static dashboard with a farm plan for each.
+
+## Model (radar-3, comps-calibrated)
+
+```
+implied = TVL × multiple × growth × maturity
+```
+
+- **multiple** — the median market-cap / TVL of the live-token protocols in the same
+  category (at least 3 peers, otherwise the global median), clamped to 0.05–2.0.
+- **growth** — 1 + clamped 7-day TVL change (−60% to +120%) × 0.5.
+- **maturity** — 0.7 + 0.3 × min(age, 4 years) / 4 years; age unknown counts as 1 year.
+
+The board covers the snapshot's whole watchlist, plus the rankable pre-token protocols
+below the $50M floor. Excluded from ranking, by the same visible rule the house used
+for the watchlist: centralised exchanges, bridges, liquid staking / restaking products,
+version-marked names, names carrying wrapped / staked / staking, and names beginning
+with an exchange's name. A ticker-collision check (below-floor rows only) additionally
+excludes names that tokenise to an already-traded symbol (e.g. `avETH` → ETH). See
+`NOTES.md` for the full exclusion rules and their limits.
+
+Each row carries a confidence tier (High / Medium / Speculative, from watchlist
+membership, age and category) shown as a badge in the dashboard, and a
+category-specific 6-step farm plan (allocator, RWA, DEX/CDP, lending, …) instead
+of one generic template. The dashboard also shows an aggregate metrics strip
+(total pipeline implied value, median multiple, row count, tier counts) and
+offline Copy JSON / Download CSV export buttons.
+
+## Run it
+
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input <snapshot.json>
+```
+
+Node 22.18 or later, standard library only, no network. `main.ts` reads the snapshot
+(default `/input/snapshot.json`) and writes `board.json`, `data.js`, `dashboard/`,
+`screenshots/` and `dossier.json` to the output directory. The run is deterministic:
+the same snapshot bytes always write the same output bytes.
+
+Open `out/dashboard/index.html` in a browser (it reads `out/data.js` beside it).
