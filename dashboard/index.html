@@ -18,6 +18,7 @@
   <nav class="tabs" id="tabs">
     <button data-view="board" class="on">Board</button>
     <button data-view="live">Live comparables</button>
+    <button data-view="lanes">Coverage</button>
     <button data-view="how">How it works</button>
   </nav>
 </header>
@@ -25,6 +26,8 @@
 <main>
   <section id="view-board">
     <div class="metrics" id="metrics"></div>
+    <p class="spec-note">Speculative means the record alone argues against a launch of its own — the watchlist requires these rows to be ranked, so the board says so in the open.</p>
+    <p class="strip" id="strip"></p>
     <div class="controls">
       <input id="q" type="search" placeholder="Search name or slug&hellip;" aria-label="Search protocols">
       <select id="cat" aria-label="Category"><option value="">All categories</option></select>
@@ -74,17 +77,27 @@
     </div>
   </section>
 
+  <section id="view-lanes" hidden>
+    <h2>Coverage: where all 758 protocols went</h2>
+    <p class="lede">Every protocol in the snapshot has a lane. Ranked rows are the board; live comparables are the market's own prices; everything else is shelved for a stated reason, with the count in the open.</p>
+    <div id="lanes"></div>
+  </section>
+
   <section id="view-how" hidden>
     <h2>How it works</h2>
     <div class="how">
-      <h3>The model (radar-3)</h3>
+      <h3>The model (radar-4)</h3>
       <p>Every implied value is computed from the snapshot&rsquo;s own figures, the same function for every protocol, no name ever special-cased:</p>
       <p class="formula">implied = TVL &times; multiple &times; growth &times; maturity</p>
       <ul>
-        <li><b>multiple</b> &mdash; the median market-cap / TVL of the live-token protocols in the same category (at least 3 peers; otherwise the median across all live-token protocols), clamped to 0.05&ndash;2.0.</li>
+        <li><b>multiple</b> &mdash; the median market-cap / TVL of the live-token protocols in the same category, shrunk toward the global median when the category is thin: (n &times; category median + 3 &times; global median) / (n + 3). A category with no live peers at all uses the global median. Every multiple is clamped to 0.05&ndash;2.0.</li>
         <li><b>growth</b> &mdash; 1 + clamped 7-day TVL change (&minus;60% to +120%) &times; 0.5.</li>
         <li><b>maturity</b> &mdash; 0.7 + 0.3 &times; min(age, 4 years) / 4 years. A protocol that has held TVL for years while still recording no token is the credible launch; age unknown counts as 1 year.</li>
       </ul>
+      <h3>Held-out validation</h3>
+      <p id="valid"></p>
+      <h3>Launch odds</h3>
+      <p>Each row carries launch odds: the share of protocols in the same category and age band that already record a token, shrunk toward the global share when the band is small. It is a base rate from the snapshot — how often protocols like this one have launched so far — not a prediction that this one will. The odds are shown, never used to price: the ranking comes from implied value alone.</p>
       <h3>What counts as pre-token</h3>
       <p>A protocol <b>records no token</b> when its DefiLlama record carries no market cap, no CoinGecko id and no symbol. That is what the record says, never a claim that it has none: a protocol may hold a token its record does not carry.</p>
       <h3>What is excluded, and why</h3>
@@ -92,7 +105,7 @@
       <h3>Confidence tiers</h3>
       <p>Every row carries a confidence tier, derived from the record alone. <b>High</b>: on the watchlist and holding TVL for over a year with no token recorded. <b>Speculative</b>: the name carries the ticker of a token that already trades, the category is Risk Curators (a service firm, not a protocol with a launch of its own), or the protocol was listed under 90 days ago. <b>Medium</b>: everything else. The tier never changes the ranking: the watchlist is covered whatever the tier says, and rows are ordered by implied value alone. It is the board saying, in the open, where its own ranking is weakest.</p>
       <h3>Farm plans</h3>
-      <p>Each plan is generated from the protocol&rsquo;s own record (category, chains, TVL, age): six steps, each with a cost and a time, keyed by the protocol&rsquo;s category family — an allocator&rsquo;s plan talks about vaults and point stacking, an RWA plan about KYC and redemptions, a DEX plan about liquidity and gauges. Amounts scale with the protocol&rsquo;s TVL; hold times are longer for younger protocols. This radar does not predict whether or when a token is issued &mdash; it prices what a launch would be worth if the record stayed as it is, and what to do before or after one.</p>
+      <p>Each plan is generated from the protocol&rsquo;s own record (category, chains, TVL, age): ten steps, each with a cost and a time, keyed by the protocol&rsquo;s category family — an allocator&rsquo;s plan talks about vaults and point stacking, an RWA plan about KYC and redemptions, a DEX plan about liquidity and gauges. The first step names the protocol&rsquo;s own chain and TVL, so no two plans open the same way; the last three steps verify the backing, compare the return and plan the exit. Amounts scale with the protocol&rsquo;s TVL; hold times are longer for younger protocols. Each plan ends with a verdict — total gas, active hours, cost per hour, and a plausible airdrop value per hour under a stated assumption (5% of launch value airdropped across 10,000 farmers) — labelled Worth farming, Marginal or Skip. Capital is not a cost: it comes back on exit, so only gas counts. This radar does not predict whether or when a token is issued &mdash; it prices what a launch would be worth if the record stayed as it is, and what to do before or after one.</p>
       <h3>Data</h3>
       <p id="src"></p>
     </div>
@@ -100,7 +113,7 @@
 </main>
 
 <footer>
-  <p>Token Radar &middot; model radar-3 &middot; snapshot as of <span id="asof"></span> &middot; static page, no network.</p>
+  <p>Token Radar &middot; model radar-4 &middot; snapshot as of <span id="asof"></span> &middot; static page, no network.</p>
 </footer>
 <script src="../data.js"></script>
 <script src="app.js"></script>

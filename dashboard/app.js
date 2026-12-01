@@ -1,7 +1,7 @@
 // Token Radar dashboard: renders window.RADAR (written by main.ts into data.js).
 // No fetch, no network. State lives in the URL hash so a view can be linked:
 // #detail=<slug> opens a protocol, #cat=<category> / #chain=<chain> / #watchlist=1 filter the
-// board, #view=live|how switches tabs.
+// board, #view=live|lanes|how switches tabs.
 
 const D = window.RADAR;
 const $ = (id) => document.getElementById(id);
@@ -16,6 +16,13 @@ function usd(n) {
   if (abs >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
   if (abs >= 1e3) return '$' + (n / 1e3).toFixed(1) + 'K';
   return '$' + Math.round(n);
+}
+
+/** $12.34 for small amounts, $1.23B / $45.6M / $789K above $1,000. */
+function usd2(n) {
+  if (n === null || n === undefined) return '—';
+  if (Math.abs(n) >= 1000) return usd(n);
+  return '$' + n.toFixed(2);
 }
 
 /** +12.5% / -4.0% / —, with a class for the colour. */
@@ -101,11 +108,40 @@ function renderMetrics() {
     : (mults[mults.length / 2 - 1] + mults[mults.length / 2]) / 2;
   const tiers = { High: 0, Medium: 0, Speculative: 0 };
   rows.forEach((r) => { tiers[r.confidence_tier] = (tiers[r.confidence_tier] || 0) + 1; });
+  const t = tiers.High + tiers.Medium + tiers.Speculative;
   $('metrics').innerHTML =
     '<div class="stat"><b>' + usd(total) + '</b><span>total pipeline implied value</span></div>' +
-    '<div class="stat"><b>' + med.toFixed(3) + '×</b><span>median multiple</span></div>' +
+    '<div class="stat"><b>' + med.toFixed(3) + '×</b><span>median row multiple · global ' + D.global_multiple.toFixed(3) + '×</span></div>' +
     '<div class="stat"><b>' + rows.length + '</b><span>ranked · ' + D.watchlist_size + ' watchlist</span></div>' +
-    '<div class="stat"><b>' + tiers.High + ' / ' + tiers.Medium + ' / ' + tiers.Speculative + '</b><span>confidence High / Medium / Speculative</span></div>';
+    '<div class="stat"><b>' + tiers.High + ' / ' + tiers.Medium + ' / ' + tiers.Speculative + '</b><span>confidence High / Medium / Speculative</span></div>' +
+    '<div class="tierbar"><span class="seg seg-high" style="width:' + (tiers.High / t * 100).toFixed(1) + '%"></span>' +
+    '<span class="seg seg-medium" style="width:' + (tiers.Medium / t * 100).toFixed(1) + '%"></span>' +
+    '<span class="seg seg-spec" style="width:' + (tiers.Speculative / t * 100).toFixed(1) + '%"></span></div>';
+}
+
+/** The integrity strip: every protocol in the snapshot, accounted for in one line. */
+function renderStrip() {
+  const L = D.lanes;
+  const shelved = L.shelved.map((s) => s.count + ' ' + s.reason).join(', ');
+  $('strip').textContent =
+    'Integrity: ' + L.total + ' protocols in the snapshot → ' + L.ranked + ' ranked + ' +
+    L.live_shown + ' live comparables + ' + L.live_other + ' already trade + ' +
+    (L.total - L.ranked - L.live_shown - L.live_other) + ' shelved (' + shelved + ').';
+}
+
+/** The Coverage tab: every lane, with counts and a few checkable slugs. */
+function renderLanes() {
+  const L = D.lanes;
+  const lane = (label, count, note) =>
+    '<div class="lane"><span class="lane-n"><b>' + count + '</b></span><span><b>' + esc(label) + '</b>' + (note ? ' — ' + esc(note) : '') + '</span></div>';
+  let html = lane('Ranked on the board', L.ranked, 'the 40 watchlist protocols plus the rankable pre-token protocols below the $50M floor');
+  html += lane('Live comparables', L.live_shown, 'the 24 largest live-token protocols by market cap, shown apart — never ranked as launches');
+  html += lane('Already trade', L.live_other, 'live-token protocols outside the top 24 comparables');
+  for (const s of L.shelved) {
+    const more = s.count > s.slugs.length ? ', …and ' + (s.count - s.slugs.length) + ' more' : '';
+    html += lane('Shelved: ' + s.reason, s.count, s.slugs.join(', ') + more);
+  }
+  $('lanes').innerHTML = html;
 }
 
 function renderBoard() {
@@ -149,29 +185,39 @@ function renderDetail() {
   const r = state.sel ? bySlug.get(state.sel) : null;
   if (!r) { el.hidden = true; el.innerHTML = ''; return; }
   const [g, gc] = pct(r.change_7d);
-  const multNote = r.multiple_source === 'category'
-    ? 'median of ' + r.multiple_peers + ' live ' + (r.category ?? '') + ' peers'
-    : 'global median (too few live peers in this category)';
+  const multNote = r.multiple_note;
   const base = r.tvl_usd * r.multiple;
+  const chainList = r.chains.length > 3
+    ? r.chains.slice(0, 3).join(', ') + ' …and ' + (r.chains.length - 3) + ' more'
+    : r.chains.join(', ') || '—';
+  const maxTvl = Math.max.apply(null, rows.map((x) => x.tvl_usd));
+  const tvlPct = Math.max(1, Math.round((r.tvl_usd / maxTvl) * 100));
+  const v = r.farm_verdict;
+  const netSign = v.net_per_hour_usd >= 0 ? '+' : '−';
   el.hidden = false;
   el.innerHTML =
     '<h2>' + esc(r.name) + ' <span class="slug">#' + r.rank + ' · ' + esc(r.slug) + '</span></h2>' +
     '<div class="facts"><span>Category: <b>' + esc(r.category ?? '—') + '</b></span>' +
-    '<span>Chains: <b>' + esc(r.chains.join(', ') || '—') + '</b></span>' +
+    '<span>Chains: <b>' + esc(chainList) + '</b></span>' +
     '<span>TVL: <b>' + usd(r.tvl_usd) + '</b></span>' +
     '<span>7d: <b class="' + gc + '">' + g + '</b></span>' +
     '<span>Age: <b>' + age(r.age_days) + '</b></span>' +
     '<span>Listed: <b>' + esc(r.listed_at ?? '—') + '</b></span>' +
     '<span>Token: <b>records none</b></span>' +
     '<span>Confidence: ' + tierBadge(r) + '</span></div>' +
+    '<div class="tvlbar"><span style="width:' + tvlPct + '%"></span></div>' +
+    '<p class="tvlbar-note">TVL ' + usd(r.tvl_usd) + ' — ' + tvlPct + '% of the largest TVL on the board.</p>' +
     '<h3>Implied value: ' + usd(r.implied_value_usd) + '</h3>' +
     '<div class="modelbox">' +
-    '<div><span>Base: TVL &times; multiple (' + multNote + ')</span><span>' + usd(r.tvl_usd) + ' &times; ' + r.multiple + ' = ' + usd(base) + '</span></div>' +
+    '<div><span>Base: TVL &times; multiple (' + esc(multNote) + ')</span><span>' + usd(r.tvl_usd) + ' &times; ' + r.multiple + ' = ' + usd(base) + '</span></div>' +
     '<div><span>Growth: 7-day change ' + g + '</span><span>&times; ' + r.growth_multiplier + '</span></div>' +
     '<div><span>Maturity: ' + age(r.age_days) + ' with no token recorded</span><span>&times; ' + r.maturity_multiplier + '</span></div>' +
     '<div class="total"><span>Implied launch value</span><span>' + usd(r.implied_value_usd) + '</span></div>' +
     '</div>' +
+    '<p class="peers">Priced from: ' + r.peers.map((p) => esc(p.name) + ' (' + usd(p.mcap_usd) + ' / ' + usd(p.tvl_usd) + ' = ' + p.ratio.toFixed(3) + '×)').join(', ') + '.</p>' +
+    '<p class="odds">Launch odds: <b>' + Math.round(r.launch_odds * 100) + '%</b> — ' + esc(r.launch_odds_basis) + '. A base rate, not a prediction.</p>' +
     '<p class="tier-note">Confidence ' + esc(r.confidence_tier) + ': ' + esc(r.confidence_reason.charAt(0).toUpperCase() + r.confidence_reason.slice(1)) + '.</p>' +
+    '<div class="verdict verdict-' + v.verdict.toLowerCase().replace(' ', '-') + '"><b>Farm verdict: ' + esc(v.verdict) + '</b> — ' + usd2(v.expected_per_hour_usd) + ' expected per active hour against ' + usd2(v.cost_per_hour_usd) + ' gas per hour (net ' + netSign + usd2(Math.abs(v.net_per_hour_usd)).slice(1) + '/hr). Total gas ' + usd2(v.total_cost_usd) + ' over ' + v.active_hours + ' active hours. ' + esc(v.assumption) + '; capital is returned on exit, not spent.</div>' +
     '<h3>Farm plan</h3>' +
     '<ol class="steps">' + r.farm_steps.map((s) => {
       const m = s.match(/^(.*?) Cost: (.*?)\. Time: (.*?)\.$/);
@@ -202,8 +248,10 @@ function renderTabs() {
   });
   $('view-board').hidden = state.view !== 'board';
   $('view-live').hidden = state.view !== 'live';
+  $('view-lanes').hidden = state.view !== 'lanes';
   $('view-how').hidden = state.view !== 'how';
   if (state.view === 'live') renderLive();
+  if (state.view === 'lanes') renderLanes();
 }
 
 function fillSelects() {
@@ -294,6 +342,8 @@ function init() {
   });
   renderTabs();
   renderMetrics();
+  renderStrip();
+  $('valid').textContent = D.validation.verdict;
   renderBoard();
   renderDetail();
   if (state.sel && bySlug.has(state.sel)) {
