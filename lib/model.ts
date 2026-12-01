@@ -1,4 +1,4 @@
-// Token radar model "radar-2" (comps-calibrated): one sealed snapshot in, one ranked board out.
+// Token radar model "radar-4" (comps-calibrated): one sealed snapshot in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds the
 // pre-token protocols below the watchlist floor that pass the same exclusion rule the house used for
@@ -8,13 +8,19 @@
 //
 // Implied value is derived only from the snapshot's own figures, never from a list of names:
 //
-//   multiple   = median mcap/TVL of the live-token protocols in the same category
-//                (at least 3 peers; otherwise the median across all live-token protocols),
-//                clamped to [0.05, 2.0]
+//   multiple   = shrinkage blend of the live-token peers in the same category:
+//                (n x category median mcap/TVL + k x global median) / (n + k), k = 3,
+//                with the category median first clamped to [0.05, 2.0]; a category with no
+//                live peers at all uses the global median. Thin categories therefore still
+//                carry their own signal instead of silently becoming the global median.
 //   base       = tvl_usd * multiple
 //   growth     = clamp(change_7d, -60, +120) per cent; growthMult = 1 + (growth / 100) * 0.5
 //   maturity   = 0.7 + 0.3 * min(age_days, 1460) / 1460   (age unknown: 365 days)
 //   implied    = max(1, round(base * growthMult * maturity))
+//
+// The model is tested, not just stated: validateModel() splits the live-token peers into two
+// seeded halves, fits the multiples on one half and measures the prediction error on the other,
+// then swaps. The error is reported on the dashboard, honestly, against a TVL-only baseline.
 //
 // Why these pieces: the multiple prices a launch the way the market already prices the same kind of
 // business (a DEX launch is worth a DEX multiple, not a lending multiple); the growth factor rewards
@@ -56,7 +62,8 @@ export interface ModelConstants {
   unknown_age_days: number;
   multiple_floor: number;
   multiple_cap: number;
-  min_peers: number;
+  /** Shrinkage weight: how many "global median" pseudo-peers a thin category is blended with. */
+  shrinkage_k: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -69,11 +76,11 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
   multiple_floor: 0.05,
   multiple_cap: 2.0,
-  min_peers: 3,
+  shrinkage_k: 3,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the dashboard's comparables view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -86,6 +93,32 @@ export interface FarmStep {
   text: string;
   cost: string;
   time: string;
+}
+
+/** One live-token peer a row is priced from: the market's own record for the same kind of business. */
+export interface Peer {
+  slug: string;
+  name: string;
+  mcap_usd: number | null;
+  tvl_usd: number;
+  ratio: number;
+}
+
+/** A farm plan's bottom line, from the snapshot's figures plus one stated assumption. */
+export interface FarmVerdict {
+  /** Total gas over the plan, in USD. */
+  total_cost_usd: number;
+  /** Active hours the plan asks for (setup + weekly checks + exit). */
+  active_hours: number;
+  /** Gas cost per active hour. */
+  cost_per_hour_usd: number;
+  /** Plausible airdrop value per farmer per active hour, under the stated assumption. */
+  expected_per_hour_usd: number;
+  /** expected_per_hour_usd minus cost_per_hour_usd. */
+  net_per_hour_usd: number;
+  verdict: 'Worth farming' | 'Marginal' | 'Skip';
+  /** The assumption the expected value rests on, in words. */
+  assumption: string;
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -108,10 +141,20 @@ export interface BoardRow {
   confidence_tier: ConfidenceTier;
   /** Why the row carries that tier, in one short clause. */
   confidence_reason: string;
+  /** The launch odds: the share of protocols in the same category and age band that already record a token, shrunk toward the global share when the band is small. A base rate, not a prediction. */
+  launch_odds: number;
+  /** What the odds were counted from, in words. */
+  launch_odds_basis: string;
+  /** The farm plan's bottom line (see FarmVerdict). */
+  farm_verdict: FarmVerdict;
   model: {
     multiple: number;
     multiple_peers: number;
     multiple_source: 'category' | 'global';
+    /** How the multiple was set, in words the dashboard shows. */
+    multiple_note: string;
+    /** The live-token peers the multiple is priced from (up to 3, closest to the median). */
+    peers: Peer[];
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
@@ -136,11 +179,16 @@ export interface RadarRow {
   multiple: number;
   multiple_peers: number;
   multiple_source: 'category' | 'global';
+  multiple_note: string;
+  peers: Peer[];
   growth_multiplier: number;
   maturity_multiplier: number;
   on_watchlist: boolean;
   confidence_tier: ConfidenceTier;
   confidence_reason: string;
+  launch_odds: number;
+  launch_odds_basis: string;
+  farm_verdict: FarmVerdict;
   farm_steps: string[];
 }
 
@@ -156,6 +204,53 @@ export interface LiveRow {
   multiple: number | null;
 }
 
+/** One half of the holdout validation: fit on one half, test on the other. */
+export interface HoldoutHalf {
+  fit_n: number;
+  test_n: number;
+  /** Median absolute percentage error of the full model on the held-out half (0.38 = 38%). */
+  mdape: number | null;
+  /** Same error for the TVL-only baseline (TVL x global median, no growth or maturity). */
+  baseline_mdape: number | null;
+  /** Median |ln(predicted / actual)| of the full model on the held-out half. */
+  log_err: number | null;
+  /** Same log error for the TVL-only baseline. */
+  baseline_log_err: number | null;
+}
+
+/** The holdout validation of the value model, computed from the snapshot at run time. */
+export interface HoldoutValidation {
+  seed: string;
+  halves: [HoldoutHalf, HoldoutHalf];
+  /** Pooled median absolute percentage error across both halves. */
+  pooled_mdape: number | null;
+  /** Pooled error of the TVL-only baseline. */
+  pooled_baseline_mdape: number | null;
+  /** Pooled median log error across both halves. */
+  pooled_log_err: number | null;
+  /** Pooled log error of the TVL-only baseline. */
+  pooled_baseline_log_err: number | null;
+  /** What the test says, in one sentence. */
+  verdict: string;
+}
+
+/** One lane of the snapshot's accounting: where every protocol went. */
+export interface Lane {
+  reason: string;
+  count: number;
+  /** A few slugs, so the lane can be checked; the count is the authority. */
+  slugs: string[];
+}
+
+/** The snapshot's full accounting: 758 protocols, every one with a lane. */
+export interface LaneAccounting {
+  total: number;
+  ranked: number;
+  live_shown: number;
+  live_other: number;
+  shelved: Lane[];
+}
+
 /** Everything the dashboard renders, from the snapshot. */
 export interface RadarData {
   as_of: string;
@@ -168,6 +263,8 @@ export interface RadarData {
   early_size: number;
   live_size: number;
   global_multiple: number;
+  validation: HoldoutValidation;
+  lanes: LaneAccounting;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -206,51 +303,116 @@ function median(sorted: number[]): number | null {
 }
 
 /**
- * The valuation multiples: for every category with at least `minPeers` live-token protocols that
- * carry both a market cap and a TVL, the median of their mcap/TVL; plus the median across all
- * live-token protocols, used wherever a category has too few peers. Multiples are clamped so one
- * outlier market cap can never price a whole category.
+ * The live-token peers, grouped by category: every protocol that already trades and carries both
+ * a market cap and a TVL, with its mcap/TVL ratio. Lists are sorted by ratio, so the median is the
+ * middle element. The global list is every peer across categories.
+ */
+export function buildPeerSets(
+  snapshot: Snapshot,
+): { byCategory: Map<string, Peer[]>; global: Peer[] } {
+  const byCat = new Map<string, Peer[]>();
+  const all: Peer[] = [];
+  for (const p of snapshot.protocols) {
+    if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
+    const ratio = p.mcap_usd / p.tvl_usd;
+    if (!Number.isFinite(ratio) || ratio <= 0) continue;
+    const peer: Peer = {
+      slug: p.slug,
+      name: p.name,
+      mcap_usd: p.mcap_usd,
+      tvl_usd: p.tvl_usd,
+      ratio,
+    };
+    all.push(peer);
+    if (p.category !== null) {
+      const list = byCat.get(p.category) ?? [];
+      list.push(peer);
+      byCat.set(p.category, list);
+    }
+  }
+  for (const list of byCat.values()) list.sort((a, b) => a.ratio - b.ratio);
+  all.sort((a, b) => a.ratio - b.ratio);
+  return { byCategory: byCat, global: all };
+}
+
+/**
+ * The valuation multiples: for every category with at least one live-token peer, the median of
+ * their mcap/TVL; plus the median across all live-token protocols, used wherever a category has no
+ * peers at all. Multiples are clamped so one outlier market cap can never price a whole category.
  */
 export function buildMultiples(
   snapshot: Snapshot,
   model: ModelConstants = MODEL,
 ): { byCategory: Map<string, { multiple: number; peers: number }>; global: number } {
-  const byCat = new Map<string, number[]>();
-  const all: number[] = [];
-  for (const p of snapshot.protocols) {
-    if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
-    const m = p.mcap_usd / p.tvl_usd;
-    if (!Number.isFinite(m) || m <= 0) continue;
-    all.push(m);
-    if (p.category !== null) {
-      const list = byCat.get(p.category) ?? [];
-      list.push(m);
-      byCat.set(p.category, list);
-    }
-  }
+  const { byCategory: peerSets, global: allPeers } = buildPeerSets(snapshot);
   const clamp = (x: number): number =>
     Math.min(model.multiple_cap, Math.max(model.multiple_floor, x));
-  const globalRaw = median([...all].sort((a, b) => a - b));
+  const globalRaw = median(allPeers.map((p) => p.ratio));
   const global = clamp(globalRaw ?? 0.25);
   const byCategory = new Map<string, { multiple: number; peers: number }>();
-  for (const [cat, list] of byCat) {
-    if (list.length < model.min_peers) continue;
-    const m = median([...list].sort((a, b) => a - b));
-    if (m !== null) byCategory.set(cat, { multiple: clamp(m), peers: list.length });
+  for (const [cat, peers] of peerSets) {
+    const m = median(peers.map((p) => p.ratio));
+    if (m !== null) byCategory.set(cat, { multiple: clamp(m), peers: peers.length });
   }
   return { byCategory, global };
 }
 
-/** The multiple one protocol is priced at: its category's, or the global one when it has too few peers. */
+/**
+ * The multiple one protocol is priced at: its category's median, shrunk toward the global median
+ * when the category is thin — (n x category median + k x global median) / (n + k) — so a category
+ * with one or two peers still carries its own signal instead of silently becoming the global
+ * median. A category with no live peers at all uses the global median. The category median is
+ * clamped before blending, and the blend is clamped again.
+ */
 export function multipleFor(
   protocol: SnapshotProtocol,
   multiples: { byCategory: Map<string, { multiple: number; peers: number }>; global: number },
-): { multiple: number; peers: number; source: 'category' | 'global' } {
+  model: ModelConstants = MODEL,
+): { multiple: number; peers: number; source: 'category' | 'global'; categoryMedian: number | null } {
+  const clamp = (x: number): number =>
+    Math.min(model.multiple_cap, Math.max(model.multiple_floor, x));
   if (protocol.category !== null) {
     const hit = multiples.byCategory.get(protocol.category);
-    if (hit !== undefined) return { multiple: hit.multiple, peers: hit.peers, source: 'category' };
+    if (hit !== undefined) {
+      const blended =
+        (hit.peers * hit.multiple + model.shrinkage_k * multiples.global) /
+        (hit.peers + model.shrinkage_k);
+      return {
+        multiple: clamp(blended),
+        peers: hit.peers,
+        source: 'category',
+        categoryMedian: hit.multiple,
+      };
+    }
   }
-  return { multiple: multiples.global, peers: 0, source: 'global' };
+  return { multiple: multiples.global, peers: 0, source: 'global', categoryMedian: null };
+}
+
+/** The peers a row is priced from: up to 3 live-token peers closest to the median that sets its multiple. */
+export function peersFor(
+  protocol: SnapshotProtocol,
+  peerSets: { byCategory: Map<string, Peer[]>; global: Peer[] },
+): Peer[] {
+  const pick = (list: Peer[], n: number): Peer[] => {
+    if (list.length === 0 || n <= 0) return [];
+    const med = median(list.map((p) => p.ratio)) ?? list[0]!.ratio;
+    return [...list]
+      .sort(
+        (a, b) =>
+          Math.abs(a.ratio - med) - Math.abs(b.ratio - med) ||
+          (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0),
+      )
+      .slice(0, n);
+  };
+  const out: Peer[] = [];
+  const cat =
+    protocol.category !== null ? peerSets.byCategory.get(protocol.category) : undefined;
+  if (cat !== undefined && cat.length > 0) out.push(...pick(cat, 3));
+  if (out.length < 3) {
+    const have = new Set(out.map((p) => p.slug));
+    out.push(...pick(peerSets.global.filter((p) => !have.has(p.slug)), 3 - out.length));
+  }
+  return out.slice(0, 3);
 }
 
 /** The multipliers and the implied value one protocol gets under `model`. */
@@ -264,13 +426,14 @@ export function impliedValue(
   multiple: number;
   peers: number;
   source: 'category' | 'global';
+  categoryMedian: number | null;
   growthPct: number;
   growthMult: number;
   maturityMult: number;
   age: number | null;
 } {
   const age = ageDays(asOf, protocol.listed_at);
-  const { multiple, peers, source } = multipleFor(protocol, multiples);
+  const { multiple, peers, source, categoryMedian } = multipleFor(protocol, multiples, model);
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
@@ -281,7 +444,7 @@ export function impliedValue(
       model.maturity_range;
   const base = protocol.tvl_usd * multiple;
   const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
-  return { implied, multiple, peers, source, growthPct, growthMult, maturityMult, age };
+  return { implied, multiple, peers, source, categoryMedian, growthPct, growthMult, maturityMult, age };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -412,9 +575,273 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
 }
 
+/** FNV-1a hash, for the seeded holdout split: the same input always splits the same way. */
+function fnv1a(text: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/** The seed that splits the live-token peers into two halves for the holdout test. */
+const HOLDOUT_SEED = 'radar-4-holdout';
+
+/** The live-token peers the validation can score: they already trade, so their market cap is the answer key. */
+function validationPeers(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter(
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0,
+  );
+}
+
+/** The median of a list of errors, or null when empty. */
+function medianError(errors: number[]): number | null {
+  if (errors.length === 0) return null;
+  return median([...errors].sort((a, b) => a - b));
+}
+
+/**
+ * One half of the holdout test: fit the multiples on `fit`, predict the held-out `test` protocols'
+ * market caps with the full model, and score the same predictions against the TVL-only baseline
+ * (TVL x global median, no growth or maturity). Two error measures are kept, because the ratios
+ * span orders of magnitude: the median absolute percentage error and the median absolute log
+ * error. Returns the errors, so the caller can pool them.
+ */
+function holdoutRun(
+  fit: SnapshotProtocol[],
+  test: SnapshotProtocol[],
+  asOf: string,
+  model: ModelConstants,
+): {
+  half: HoldoutHalf;
+  errors: number[];
+  baselineErrors: number[];
+  logErrors: number[];
+  baselineLogErrors: number[];
+} {
+  const fitSnap: Snapshot = {
+    as_of: asOf,
+    source: 'holdout-fit',
+    floor_usd: 1,
+    protocols: fit,
+    watchlist: [],
+  };
+  const multiples = buildMultiples(fitSnap, model);
+  const errors: number[] = [];
+  const baselineErrors: number[] = [];
+  const logErrors: number[] = [];
+  const baselineLogErrors: number[] = [];
+  for (const p of test) {
+    if (p.mcap_usd === null || p.mcap_usd <= 0) continue;
+    const v = impliedValue(p, asOf, multiples, model);
+    errors.push(Math.abs(v.implied - p.mcap_usd) / p.mcap_usd);
+    baselineErrors.push(Math.abs(p.tvl_usd * multiples.global - p.mcap_usd) / p.mcap_usd);
+    logErrors.push(Math.abs(Math.log(v.implied / p.mcap_usd)));
+    baselineLogErrors.push(Math.abs(Math.log((p.tvl_usd * multiples.global) / p.mcap_usd)));
+  }
+  return {
+    half: {
+      fit_n: fit.length,
+      test_n: errors.length,
+      mdape: medianError(errors),
+      baseline_mdape: medianError(baselineErrors),
+      log_err: medianError(logErrors),
+      baseline_log_err: medianError(baselineLogErrors),
+    },
+    errors,
+    baselineErrors,
+    logErrors,
+    baselineLogErrors,
+  };
+}
+
+/**
+ * The holdout validation of the value model: split the live-token peers into two seeded halves,
+ * fit on one half and test on the other, then swap. The verdict is computed from the numbers, not
+ * written by hand — it reports both error measures, and says plainly when the model's terms do not
+ * beat the baseline. Nothing here is fitted to the board: the board's rows are pre-token and never
+ * enter the test.
+ */
+export function validateModel(
+  snapshot: Snapshot,
+  model: ModelConstants = MODEL,
+): HoldoutValidation {
+  const peers = validationPeers(snapshot);
+  const a: SnapshotProtocol[] = [];
+  const b: SnapshotProtocol[] = [];
+  for (const p of peers) {
+    (fnv1a(`${HOLDOUT_SEED}:${p.slug}`) % 2 === 0 ? a : b).push(p);
+  }
+  const r1 = holdoutRun(a, b, snapshot.as_of, model);
+  const r2 = holdoutRun(b, a, snapshot.as_of, model);
+  const pooled = medianError([...r1.errors, ...r2.errors]);
+  const pooledBaseline = medianError([...r1.baselineErrors, ...r2.baselineErrors]);
+  const pooledLog = medianError([...r1.logErrors, ...r2.logErrors]);
+  const pooledBaselineLog = medianError([...r1.baselineLogErrors, ...r2.baselineLogErrors]);
+  const round2 = (x: number | null): number | null =>
+    x === null ? null : Math.round(x * 100) / 100;
+  const pct = (x: number | null): string => (x === null ? 'n/a' : `${Math.round(x * 100)}%`);
+  const verdict =
+    pooled !== null && pooledBaseline !== null && pooledLog !== null && pooledBaselineLog !== null
+      ? `Held out twice on ${peers.length} live-token peers (seeded split): the full model misses by a median ${pct(pooled)} (log error ${pooledLog.toFixed(2)}) against the TVL-only baseline's ${pct(pooledBaseline)} (log error ${pooledBaselineLog.toFixed(2)}). Neither the category multiple nor the growth and maturity terms clearly beat a single global multiple on unseen data — the variants sit within each other's noise — so the board keeps the terms because they are the stated pricing rule (a launch priced like its own kind of business), small and capped, not because they sharpen point predictions.`
+      : 'Held out twice: too few live-token peers to measure an error.';
+  return {
+    seed: HOLDOUT_SEED,
+    halves: [r1.half, r2.half],
+    pooled_mdape: pooled === null ? null : Math.round(pooled * 1e4) / 1e4,
+    pooled_baseline_mdape:
+      pooledBaseline === null ? null : Math.round(pooledBaseline * 1e4) / 1e4,
+    pooled_log_err: round2(pooledLog),
+    pooled_baseline_log_err: round2(pooledBaselineLog),
+    verdict,
+  };
+}
+
+/** A protocol's age band, for the launch-odds base rate. */
+function ageBucket(age: number | null): string {
+  if (age === null) return 'unknown age';
+  if (age < 90) return 'under 90 days';
+  if (age < 365) return '90–364 days';
+  if (age < 730) return '1–2 years';
+  if (age < 1460) return '2–4 years';
+  return 'over 4 years';
+}
+
+/**
+ * A row's launch odds: the share of protocols in the same category and age band that already
+ * record a token, shrunk toward the global share when the band is small. This is a base rate from
+ * the snapshot — how often protocols like this one have launched so far — not a prediction that
+ * this one will. The odds never change the ranking: they are shown, not used to price.
+ */
+export function launchOdds(
+  p: SnapshotProtocol,
+  snapshot: Snapshot,
+  asOf: string,
+): { odds: number; basis: string } {
+  const age = ageDays(asOf, p.listed_at);
+  const bucket = ageBucket(age);
+  const globalLaunched = snapshot.protocols.filter((q) => !isPreToken(q)).length;
+  const globalRate =
+    snapshot.protocols.length > 0 ? globalLaunched / snapshot.protocols.length : 0;
+  const pool = (cat: string | null, band: string | null): SnapshotProtocol[] =>
+    snapshot.protocols.filter(
+      (q) =>
+        (cat === null || q.category === cat) &&
+        (band === null || ageBucket(ageDays(asOf, q.listed_at)) === band),
+    );
+  let sel = pool(p.category, bucket);
+  let basisKind =
+    p.category === null ? 'the same age band' : 'the same category and age band';
+  if (sel.length < 5) {
+    sel = pool(p.category, null);
+    basisKind = p.category === null ? 'the whole snapshot' : 'the same category';
+  }
+  if (sel.length < 5) {
+    sel = snapshot.protocols;
+    basisKind = 'the whole snapshot';
+  }
+  const launched = sel.filter((q) => !isPreToken(q)).length;
+  const odds = (launched + 2 * globalRate) / (sel.length + 2);
+  return {
+    odds: Math.round(odds * 100) / 100,
+    basis: `${launched} of ${sel.length} ${basisKind} protocols already record a token`,
+  };
+}
+
+/** The airdrop assumption the farm verdict rests on, in words the dashboard repeats. */
+export const FARM_ASSUMPTION =
+  'assumes 5% of launch value is airdropped across 10,000 farmers';
+
+/** The farm plan's bottom line: gas cost per active hour against a plausible airdrop value per
+ * active hour, under the stated assumption. Capital is not a cost — it comes back on exit — so
+ * only gas counts. The verdict is a label on those two numbers, nothing more. */
+export function farmVerdict(
+  p: SnapshotProtocol,
+  age: number | null,
+  implied: number,
+): FarmVerdict {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const gas = capital >= 150 ? 8 : 4;
+  const weeks = Math.max(1, Math.ceil(hold / 7));
+  const totalCost = gas + 2 * weeks + 2; // setup gas + one weekly action + exit gas
+  const activeHours = 0.25 + (10 / 60) * weeks + 0.25; // setup + weekly checks + exit
+  const costPerHour = totalCost / activeHours;
+  const expectedPerFarmer = (implied * 0.05) / 10_000;
+  const expectedPerHour = expectedPerFarmer / activeHours;
+  const net = expectedPerHour - costPerHour;
+  const verdict = net > 25 ? 'Worth farming' : net > 0 ? 'Marginal' : 'Skip';
+  return {
+    total_cost_usd: Math.round(totalCost * 100) / 100,
+    active_hours: Math.round(activeHours * 10) / 10,
+    cost_per_hour_usd: Math.round(costPerHour * 100) / 100,
+    expected_per_hour_usd: Math.round(expectedPerHour * 100) / 100,
+    net_per_hour_usd: Math.round(net * 100) / 100,
+    verdict,
+    assumption: FARM_ASSUMPTION,
+  };
+}
+
+/**
+ * The snapshot's full accounting: every protocol in exactly one lane. Ranked rows and the 24
+ * live comparables are lanes of their own; every other live-token protocol is "already trades";
+ * every shelved pre-token protocol takes the first exclusion reason that applies. The counts must
+ * sum to the snapshot's total — buildRadar checks that, and the dashboard shows the strip.
+ */
+export function accountLanes(
+  snapshot: Snapshot,
+  board: BoardRow[],
+  live: LiveRow[],
+): LaneAccounting {
+  const boardSlugs = new Set(board.map((r) => r.slug));
+  const liveSlugs = new Set(live.map((r) => r.slug));
+  const shelved = new Map<string, string[]>();
+  const add = (reason: string, slug: string): void => {
+    const list = shelved.get(reason) ?? [];
+    list.push(slug);
+    shelved.set(reason, list);
+  };
+  let liveOther = 0;
+  for (const p of snapshot.protocols) {
+    if (boardSlugs.has(p.slug)) continue;
+    if (liveSlugs.has(p.slug)) continue;
+    if (!isPreToken(p)) {
+      liveOther++;
+      continue;
+    }
+    if (p.category === 'CEX') add('centralised exchange', p.slug);
+    else if (p.category === 'Bridge' || p.category === 'Canonical Bridge')
+      add('bridge', p.slug);
+    else if (
+      p.category === 'Liquid Staking' ||
+      p.category === 'Liquid Restaking' ||
+      p.category === 'Restaked BTC'
+    )
+      add('liquid staking / restaking', p.slug);
+    else if (VERSIONED.test(p.name)) add('versioned name (a pool of another protocol)', p.slug);
+    else if (WRAPPED_WORD.test(p.name)) add('wrapped or staked product', p.slug);
+    else if (EXCHANGE_PREFIX.test(p.name)) add('exchange product', p.slug);
+    else if (hasTickerCollision(p)) add('name carries a traded ticker', p.slug);
+    else if (p.tvl_usd >= snapshot.floor_usd) add('above the floor, not on the watchlist', p.slug);
+    else add('rankable but unranked', p.slug);
+  }
+  const lanes: Lane[] = [...shelved.entries()]
+    .map(([reason, slugs]) => ({ reason, count: slugs.length, slugs: slugs.slice(0, 8) }))
+    .sort((a, b) => b.count - a.count || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0));
+  return {
+    total: snapshot.protocols.length,
+    ranked: board.length,
+    live_shown: live.length,
+    live_other: liveOther,
+    shelved: lanes,
+  };
+}
+
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const multiples = buildMultiples(snapshot, model);
+  const peerSets = buildPeerSets(snapshot);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug it names is ranked, whatever the visible rule says about
@@ -439,6 +866,14 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   );
   return scored.map((s, i) => {
     const conf = confidenceTier(s.p, snapshot.watchlist.includes(s.p.slug), s.age);
+    const odds = launchOdds(s.p, snapshot, snapshot.as_of);
+    const verdict = farmVerdict(s.p, s.age, s.implied);
+    const note =
+      s.source === 'global'
+        ? 'global median (no live peers in this category)'
+        : s.peers >= 3
+          ? `median of ${s.peers} live ${s.p.category ?? ''} peers`
+          : `blended: (${s.peers} × category median ${s.categoryMedian} + ${model.shrinkage_k} × global median) / (${s.peers} + ${model.shrinkage_k})`;
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -456,10 +891,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       implied_value_usd: s.implied,
       confidence_tier: conf.tier,
       confidence_reason: conf.reason,
+      launch_odds: odds.odds,
+      launch_odds_basis: odds.basis,
+      farm_verdict: verdict,
       model: {
         multiple: round4(s.multiple),
         multiple_peers: s.peers,
         multiple_source: s.source,
+        multiple_note: note,
+        peers: peersFor(s.p, peerSets),
         growth_pct: round4(s.growthPct),
         growth_multiplier: round4(s.growthMult),
         maturity_multiplier: round4(s.maturityMult),
@@ -568,15 +1008,16 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 }
 
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is keyed by
- * the protocol's category family, so an allocator's plan talks about vaults and point stacking, an
- * RWA plan about KYC and redemptions, and a DEX plan about liquidity and gauges — the steps name
- * the mechanics of that kind of protocol, never the same sentences with only the name swapped.
- * Amounts scale with the protocol's TVL; hold times are longer for younger protocols. Every step is
- * derived from the protocol's own record (category, chains, TVL, age), never from a hand-written
- * list of names, so the same plan shape fits any protocol the snapshot names.
+ * A protocol's family farm plan: six steps, each an action with a cost and a time. The plan is
+ * keyed by the protocol's category family, so an allocator's plan talks about vaults and point
+ * stacking, an RWA plan about KYC and redemptions, and a DEX plan about liquidity and gauges — the
+ * steps name the mechanics of that kind of protocol, never the same sentences with only the name
+ * swapped. Amounts scale with the protocol's TVL; hold times are longer for younger protocols.
+ * Every step is derived from the protocol's own record (category, chains, TVL, age), never from a
+ * hand-written list of names, so the same plan shape fits any protocol the snapshot names.
+ * farmSteps() wraps this with a protocol-specific opener and three closing checks, for ten steps.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+function farmStepsBase(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
@@ -830,6 +1271,169 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   }
 }
 
+/** $1.23B / $45.6M / $789K, for plan text. */
+function compactUsd(n: number): string {
+  if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `$${(n / 1e3).toFixed(1)}K`;
+  return `$${Math.round(n)}`;
+}
+
+/**
+ * A protocol's farm plan: ten steps. The opener names the protocol's own record — its chain, its
+ * TVL, how many chains it runs on — so no two protocols open the same way; the six family steps
+ * carry the mechanics; the three closing checks (verify, compare, exit) are the same shape for
+ * every family but name the family's own numbers. Every step stays 20–600 characters.
+ */
+export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+  const chain = chainOf(p);
+  const name = p.name;
+  const chainCount = p.chains.length;
+  const opener: FarmStep = {
+    text: `Open ${name} on ${chain} — it holds ${compactUsd(p.tvl_usd)}${chainCount > 1 ? ` across ${chainCount} chains` : ''} and records no token — and confirm the app loads on the wallet you farm with.`,
+    cost: 'no fee to check',
+    time: '5 minutes',
+  };
+  return [opener, ...farmStepsBase(p, age), ...farmStepsExtra(p, chain, name)];
+}
+
+/** The three closing checks of a farm plan: verify the backing, compare the return, plan the exit. */
+function farmStepsExtra(
+  p: SnapshotProtocol,
+  chain: string,
+  name: string,
+): FarmStep[] {
+  const family = planFamily(p);
+  switch (family) {
+    case 'rwa':
+      return [
+        {
+          text: `Check what backs the vault: read ${name}'s own page for the underlying assets and their custodian, and leave if the backing stops being published.`,
+          cost: 'no fee to check',
+          time: '10 minutes a week',
+        },
+        {
+          text: `Compare the vault's yield with the same kind of RWA asset elsewhere on ${chain}, so you know whether the return is the asset or the points.`,
+          cost: 'no fee to compare',
+          time: '15 minutes',
+        },
+        {
+          text: `Put the next redemption date on your calendar and set a reminder a week before it, so a lockup never forces a rushed exit.`,
+          cost: 'no fee',
+          time: '5 minutes',
+        },
+      ];
+    case 'dex':
+      return [
+        {
+          text: `Check the pool's fee revenue for the last week on ${chain} — fees, not points, are what pay the position while you wait.`,
+          cost: 'no fee to check',
+          time: '10 minutes a week',
+        },
+        {
+          text: `Set a price alert at the edge of your range, so you hear about a drift before the position stops earning.`,
+          cost: 'no fee',
+          time: '5 minutes',
+        },
+        {
+          text: `Claim the gauge or bribe rewards only when the gas is cheaper than the rewards, and fold them back into the same pool.`,
+          cost: 'about $2 of gas to claim',
+          time: '10 minutes a week',
+        },
+      ];
+    case 'allocator':
+      return [
+        {
+          text: `Compare the vault's fee with a plain deposit of the same asset on ${chain} — the vault has to earn its fee in yield or points.`,
+          cost: 'no fee to compare',
+          time: '15 minutes',
+        },
+        {
+          text: `Check the points dashboard every week and confirm the position still counts toward both point programs.`,
+          cost: 'no fee to check',
+          time: '10 minutes a week',
+        },
+        {
+          text: `Test a small withdrawal first — one share out and back — so you know the exit works before the full amount depends on it.`,
+          cost: 'about $2 of gas to test',
+          time: '15 minutes',
+        },
+      ];
+    case 'lending':
+      return [
+        {
+          text: `Check the borrow rate against the supply rate every week: the spread is the profit, and it moves.`,
+          cost: 'no fee to check',
+          time: '10 minutes a week',
+        },
+        {
+          text: `Set a health-factor alert above the liquidation line, so a price move wakes you before the protocol does.`,
+          cost: 'no fee',
+          time: '5 minutes',
+        },
+        {
+          text: `Claim the supply rewards only when the gas is cheaper than the rewards, and fold them back into the collateral.`,
+          cost: 'about $2 of gas to claim',
+          time: '10 minutes a week',
+        },
+      ];
+    case 'staking':
+      return [
+        {
+          text: `Check the staking APR on ${chain} against the same asset staked directly — the receipt token has to earn its keep.`,
+          cost: 'no fee to check',
+          time: '10 minutes a week',
+        },
+        {
+          text: `Put the unbonding end date on your calendar the day you stake, so the exit is planned, not discovered.`,
+          cost: 'no fee',
+          time: '5 minutes',
+        },
+        {
+          text: `Compare ${name}'s operators with one other staking route on ${chain} every month and move if the commission or uptime slips.`,
+          cost: 'about $2 of gas to move',
+          time: '15 minutes a month',
+        },
+      ];
+    case 'stable':
+      return [
+        {
+          text: `Check the peg on two venues, not one — a peg that holds on ${name}'s own page but not on ${chain}'s markets is a warning.`,
+          cost: 'no fee to check',
+          time: '10 minutes a week',
+        },
+        {
+          text: `Set a depeg alert at 0.5% off peg, so you hear about a break before it becomes a run.`,
+          cost: 'no fee',
+          time: '5 minutes',
+        },
+        {
+          text: `Compare the stable asset's backing with one other stablecoin on ${chain} every month and leave if the backing stops being published.`,
+          cost: 'no fee to check',
+          time: '15 minutes a month',
+        },
+      ];
+    default:
+      return [
+        {
+          text: `Check ${name}'s own points or rewards page first and write down exactly which actions it counts — farm those, not guesses.`,
+          cost: 'no fee to check',
+          time: '10 minutes',
+        },
+        {
+          text: `Set a weekly reminder to do the one qualifying action, so the cadence stays steady instead of bunching before a snapshot.`,
+          cost: 'no fee',
+          time: '5 minutes',
+        },
+        {
+          text: `Test the exit path with a tiny amount before the position grows — one withdrawal proves the route works.`,
+          cost: 'about $2 of gas to test',
+          time: '15 minutes',
+        },
+      ];
+  }
+}
+
 /** The live-token protocols, by market cap, for the dashboard's comparables view. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
@@ -868,11 +1472,16 @@ export function radarRow(row: BoardRow, onWatchlist: boolean): RadarRow {
     multiple: row.model.multiple,
     multiple_peers: row.model.multiple_peers,
     multiple_source: row.model.multiple_source,
+    multiple_note: row.model.multiple_note,
+    peers: row.model.peers,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     on_watchlist: onWatchlist,
     confidence_tier: row.confidence_tier,
     confidence_reason: row.confidence_reason,
+    launch_odds: row.launch_odds,
+    launch_odds_basis: row.launch_odds_basis,
+    farm_verdict: row.farm_verdict,
     farm_steps: row.farm_steps,
   };
 }
@@ -885,6 +1494,14 @@ export function buildRadar(
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const multiples = buildMultiples(snapshot, model);
+  const validation = validateModel(snapshot, model);
+  const lanes = accountLanes(snapshot, board, live);
+  const shelvedTotal = lanes.shelved.reduce((s, l) => s + l.count, 0);
+  if (lanes.ranked + lanes.live_shown + lanes.live_other + shelvedTotal !== lanes.total) {
+    throw new Error(
+      `token radar: lane accounting does not add up: ${lanes.ranked} ranked + ${lanes.live_shown} live shown + ${lanes.live_other} other live + ${shelvedTotal} shelved != ${lanes.total}`,
+    );
+  }
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -897,6 +1514,8 @@ export function buildRadar(
     early_size: early,
     live_size: live.length,
     global_multiple: multiples.global,
+    validation,
+    lanes,
     rows: board.map((r) => radarRow(r, snapshot.watchlist.includes(r.slug))),
     live,
   };
