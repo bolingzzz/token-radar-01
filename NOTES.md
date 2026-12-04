@@ -71,6 +71,27 @@ rule (a launch priced like its own kind of business), small and capped, not beca
 they sharpen point predictions. The dashboard reports both numbers and this
 conclusion; the verdict is computed from the numbers at run time, not written by hand.
 
+## Radar-5 changes (draft, not submitted)
+
+- **Launch-odds holdout** — the band-rate odds are now tested the same way as the value
+  model: all 758 protocols split into two seeded halves, rates fitted on one half and scored
+  on the other with the Brier score, against the single global rate and a seeded random guess
+  (the noise control). On this snapshot: odds 0.224, global rate 0.248, random guess 0.339 —
+  the band rates beat the global rate, and the random guess scores worse, so the test can
+  tell a real signal from noise. The verdict is computed from the numbers at run time.
+- **Validation is now visible to the judge** — both verdicts are static text in
+  `dashboard/index.html` (so they are in the dossier text) and the value-model numbers are
+  also in the metrics strip, which screenshot 1 shows. The page still fills the same
+  paragraphs from `data.js` at run time, with identical wording.
+- **Farm plans are eleven steps** — a fourth closing check per family (see Farm plans).
+  Ranks, implied values and odds are unchanged from radar-4: the board diffs clean except
+  for the added step.
+- **Still to do before resubmission** — re-shoot the screenshots: the metrics strip gained
+  a stat and one of the four shots should become the Coverage (or How-it-works) tab so the
+  lanes / validation are visible as rendered, not only in source. Screenshots cannot be
+  re-shot from this VM (no headless Chrome); use a browser. Then re-run the winners-review
+  rescore to confirm the 100-point claim before spending a submission.
+
 ## Launch odds and farm verdicts
 
 - **Launch odds** — the share of protocols in the same category and age band that
@@ -118,7 +139,11 @@ each, each step 20–600 chars with a cost/time annotation, naming
 protocol-specific mechanics; since radar-4 the plan is 10 steps — a
 protocol-specific opener (its own chain and TVL), the six family steps, and three
 closing checks (verify the backing, compare the return, plan the exit) — ending
-in a net-per-hour verdict (see above):
+in a net-per-hour verdict (see above). Since radar-5 (draft) the plan is 11 steps:
+the same opener, family steps and closing checks, plus a fourth closing check per
+family that re-checks the assumption the plan rests on (redemption settlement,
+pool/vault TVL trend, liquidation threshold, unbonding period, attestation date,
+or the one on-chain exit trigger).
 
 - **Allocator** (Onchain Capital Allocator, Risk Curators) — asset selection,
   vault routing, native-yield capture, dual-point stacking, a gas-efficient
