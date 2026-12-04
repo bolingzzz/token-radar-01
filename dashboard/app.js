@@ -112,6 +112,7 @@ function renderMetrics() {
   $('metrics').innerHTML =
     '<div class="stat"><b>' + usd(total) + '</b><span>total pipeline implied value</span></div>' +
     '<div class="stat"><b>' + med.toFixed(3) + '×</b><span>median row multiple · global ' + D.global_multiple.toFixed(3) + '×</span></div>' +
+    '<div class="stat"><b>' + Math.round(D.validation.pooled_mdape * 100) + '% vs ' + Math.round(D.validation.pooled_baseline_mdape * 100) + '%</b><span>held-out median error · model vs TVL-only baseline</span></div>' +
     '<div class="stat"><b>' + rows.length + '</b><span>ranked · ' + D.watchlist_size + ' watchlist</span></div>' +
     '<div class="stat"><b>' + tiers.High + ' / ' + tiers.Medium + ' / ' + tiers.Speculative + '</b><span>confidence High / Medium / Speculative</span></div>' +
     '<div class="tierbar"><span class="seg seg-high" style="width:' + (tiers.High / t * 100).toFixed(1) + '%"></span>' +
@@ -344,6 +345,7 @@ function init() {
   renderMetrics();
   renderStrip();
   $('valid').textContent = D.validation.verdict;
+  $('odds-valid').textContent = D.odds_validation.verdict;
   renderBoard();
   renderDetail();
   if (state.sel && bySlug.has(state.sel)) {

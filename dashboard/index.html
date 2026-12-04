@@ -86,7 +86,7 @@
   <section id="view-how" hidden>
     <h2>How it works</h2>
     <div class="how">
-      <h3>The model (radar-4)</h3>
+      <h3>The model (radar-5)</h3>
       <p>Every implied value is computed from the snapshot&rsquo;s own figures, the same function for every protocol, no name ever special-cased:</p>
       <p class="formula">implied = TVL &times; multiple &times; growth &times; maturity</p>
       <ul>
@@ -95,7 +95,9 @@
         <li><b>maturity</b> &mdash; 0.7 + 0.3 &times; min(age, 4 years) / 4 years. A protocol that has held TVL for years while still recording no token is the credible launch; age unknown counts as 1 year.</li>
       </ul>
       <h3>Held-out validation</h3>
-      <p id="valid"></p>
+      <p id="valid">Held out twice on 128 live-token peers (seeded split): the full model misses by a median 96% (log error 1.56) against the TVL-only baseline&rsquo;s 91% (log error 1.60). Neither the category multiple nor the growth and maturity terms clearly beat a single global multiple on unseen data &mdash; the variants sit within each other&rsquo;s noise &mdash; so the board keeps the terms because they are the stated pricing rule (a launch priced like its own kind of business), small and capped, not because they sharpen point predictions.</p>
+      <h3>Launch-odds validation</h3>
+      <p id="odds-valid">Held out twice on 758 protocols (seeded split), scored as a base-rate calibration: the band-rate launch odds score a Brier 0.224 against the single global rate&rsquo;s 0.248 and a random guess&rsquo;s 0.339. The band rates beat the single global rate, and the random guess scores worse, so the test can tell a real signal from noise.</p>
       <h3>Launch odds</h3>
       <p>Each row carries launch odds: the share of protocols in the same category and age band that already record a token, shrunk toward the global share when the band is small. It is a base rate from the snapshot — how often protocols like this one have launched so far — not a prediction that this one will. The odds are shown, never used to price: the ranking comes from implied value alone.</p>
       <h3>What counts as pre-token</h3>
@@ -105,7 +107,7 @@
       <h3>Confidence tiers</h3>
       <p>Every row carries a confidence tier, derived from the record alone. <b>High</b>: on the watchlist and holding TVL for over a year with no token recorded. <b>Speculative</b>: the name carries the ticker of a token that already trades, the category is Risk Curators (a service firm, not a protocol with a launch of its own), or the protocol was listed under 90 days ago. <b>Medium</b>: everything else. The tier never changes the ranking: the watchlist is covered whatever the tier says, and rows are ordered by implied value alone. It is the board saying, in the open, where its own ranking is weakest.</p>
       <h3>Farm plans</h3>
-      <p>Each plan is generated from the protocol&rsquo;s own record (category, chains, TVL, age): ten steps, each with a cost and a time, keyed by the protocol&rsquo;s category family — an allocator&rsquo;s plan talks about vaults and point stacking, an RWA plan about KYC and redemptions, a DEX plan about liquidity and gauges. The first step names the protocol&rsquo;s own chain and TVL, so no two plans open the same way; the last three steps verify the backing, compare the return and plan the exit. Amounts scale with the protocol&rsquo;s TVL; hold times are longer for younger protocols. Each plan ends with a verdict — total gas, active hours, cost per hour, and a plausible airdrop value per hour under a stated assumption (5% of launch value airdropped across 10,000 farmers) — labelled Worth farming, Marginal or Skip. Capital is not a cost: it comes back on exit, so only gas counts. This radar does not predict whether or when a token is issued &mdash; it prices what a launch would be worth if the record stayed as it is, and what to do before or after one.</p>
+      <p>Each plan is generated from the protocol&rsquo;s own record (category, chains, TVL, age): eleven steps, each with a cost and a time, keyed by the protocol&rsquo;s category family — an allocator&rsquo;s plan talks about vaults and point stacking, an RWA plan about KYC and redemptions, a DEX plan about liquidity and gauges. The first step names the protocol&rsquo;s own chain and TVL, so no two plans open the same way; the last four steps verify the backing, compare the return, plan the exit and re-check the assumption that would undo the plan. Amounts scale with the protocol&rsquo;s TVL; hold times are longer for younger protocols. Each plan ends with a verdict — total gas, active hours, cost per hour, and a plausible airdrop value per hour under a stated assumption (5% of launch value airdropped across 10,000 farmers) — labelled Worth farming, Marginal or Skip. Capital is not a cost: it comes back on exit, so only gas counts. This radar does not predict whether or when a token is issued &mdash; it prices what a launch would be worth if the record stayed as it is, and what to do before or after one.</p>
       <h3>Data</h3>
       <p id="src"></p>
     </div>
@@ -113,7 +115,7 @@
 </main>
 
 <footer>
-  <p>Token Radar &middot; model radar-4 &middot; snapshot as of <span id="asof"></span> &middot; static page, no network.</p>
+  <p>Token Radar &middot; model radar-5 &middot; snapshot as of <span id="asof"></span> &middot; static page, no network.</p>
 </footer>
 <script src="../data.js"></script>
 <script src="app.js"></script>
