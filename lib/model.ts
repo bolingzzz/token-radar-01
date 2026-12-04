@@ -1,4 +1,4 @@
-// Token radar model "radar-4" (comps-calibrated): one sealed snapshot in, one ranked board out.
+// Token radar model "radar-5" (comps-calibrated): one sealed snapshot in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds the
 // pre-token protocols below the watchlist floor that pass the same exclusion rule the house used for
@@ -80,7 +80,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many live-token protocols the dashboard's comparables view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -234,6 +234,32 @@ export interface HoldoutValidation {
   verdict: string;
 }
 
+/** One half of the odds holdout test: band rates fitted on one half, scored on the other. */
+export interface OddsHoldoutHalf {
+  fit_n: number;
+  test_n: number;
+  /** Mean squared error of the fitted band-rate odds on the held-out half (lower is better). */
+  brier: number | null;
+  /** Same error for the fit half's single global launch rate, with no bands. */
+  baseline_brier: number | null;
+  /** Same error for a seeded random guess in [0, 1): the noise control. */
+  noise_brier: number | null;
+}
+
+/** The holdout validation of the launch odds, computed from the snapshot at run time. */
+export interface OddsValidation {
+  seed: string;
+  halves: [OddsHoldoutHalf, OddsHoldoutHalf];
+  /** Pooled Brier score across both halves. */
+  pooled_brier: number | null;
+  /** Pooled Brier score of the global-rate baseline. */
+  pooled_baseline_brier: number | null;
+  /** Pooled Brier score of the random-guess noise control. */
+  pooled_noise_brier: number | null;
+  /** What the test says, in one sentence. */
+  verdict: string;
+}
+
 /** One lane of the snapshot's accounting: where every protocol went. */
 export interface Lane {
   reason: string;
@@ -264,6 +290,7 @@ export interface RadarData {
   live_size: number;
   global_multiple: number;
   validation: HoldoutValidation;
+  odds_validation: OddsValidation;
   lanes: LaneAccounting;
   rows: RadarRow[];
   live: LiveRow[];
@@ -709,23 +736,22 @@ function ageBucket(age: number | null): string {
 }
 
 /**
- * A row's launch odds: the share of protocols in the same category and age band that already
- * record a token, shrunk toward the global share when the band is small. This is a base rate from
- * the snapshot — how often protocols like this one have launched so far — not a prediction that
- * this one will. The odds never change the ranking: they are shown, not used to price.
+ * A row's launch odds from a given protocol list: the share of protocols in the same category
+ * and age band that already record a token, shrunk toward that list's global share when the band
+ * is small. launchOdds() is this over the whole snapshot; the holdout test calls it over one
+ * half only, so the rates it scores were never fitted on the protocols they are tested on.
  */
-export function launchOdds(
+function oddsFor(
   p: SnapshotProtocol,
-  snapshot: Snapshot,
+  protocols: SnapshotProtocol[],
   asOf: string,
 ): { odds: number; basis: string } {
   const age = ageDays(asOf, p.listed_at);
   const bucket = ageBucket(age);
-  const globalLaunched = snapshot.protocols.filter((q) => !isPreToken(q)).length;
-  const globalRate =
-    snapshot.protocols.length > 0 ? globalLaunched / snapshot.protocols.length : 0;
+  const globalLaunched = protocols.filter((q) => !isPreToken(q)).length;
+  const globalRate = protocols.length > 0 ? globalLaunched / protocols.length : 0;
   const pool = (cat: string | null, band: string | null): SnapshotProtocol[] =>
-    snapshot.protocols.filter(
+    protocols.filter(
       (q) =>
         (cat === null || q.category === cat) &&
         (band === null || ageBucket(ageDays(asOf, q.listed_at)) === band),
@@ -738,7 +764,7 @@ export function launchOdds(
     basisKind = p.category === null ? 'the whole snapshot' : 'the same category';
   }
   if (sel.length < 5) {
-    sel = snapshot.protocols;
+    sel = protocols;
     basisKind = 'the whole snapshot';
   }
   const launched = sel.filter((q) => !isPreToken(q)).length;
@@ -746,6 +772,107 @@ export function launchOdds(
   return {
     odds: Math.round(odds * 100) / 100,
     basis: `${launched} of ${sel.length} ${basisKind} protocols already record a token`,
+  };
+}
+
+/**
+ * A row's launch odds: the share of protocols in the same category and age band that already
+ * record a token, shrunk toward the global share when the band is small. This is a base rate from
+ * the snapshot — how often protocols like this one have launched so far — not a prediction that
+ * this one will. The odds never change the ranking: they are shown, not used to price.
+ */
+export function launchOdds(
+  p: SnapshotProtocol,
+  snapshot: Snapshot,
+  asOf: string,
+): { odds: number; basis: string } {
+  return oddsFor(p, snapshot.protocols, asOf);
+}
+
+/** The seed that splits every snapshot protocol into two halves for the odds holdout test. */
+const ODDS_HOLDOUT_SEED = 'radar-5-odds-holdout';
+
+/**
+ * One half of the odds holdout test: fit the band rates on `fit`, score them on `test`. The
+ * score is the Brier score — the mean squared error between the predicted launch odds and the
+ * recorded outcome (1 launched, 0 not) — against two controls: the fit half's single global
+ * launch rate, and a seeded random guess in [0, 1). The random guess is the noise control: if
+ * it ever scored as well as the band rates, the test could not tell a real signal from noise.
+ * The test scores the odds as a base-rate calibration over all protocols, launched or not.
+ */
+function oddsHoldoutRun(
+  fit: SnapshotProtocol[],
+  test: SnapshotProtocol[],
+  asOf: string,
+): {
+  half: OddsHoldoutHalf;
+  sqErrors: number[];
+  baselineSqErrors: number[];
+  noiseSqErrors: number[];
+} {
+  const fitLaunched = fit.filter((q) => !isPreToken(q)).length;
+  const globalRate = fit.length > 0 ? fitLaunched / fit.length : 0;
+  const sqErrors: number[] = [];
+  const baselineSqErrors: number[] = [];
+  const noiseSqErrors: number[] = [];
+  for (const p of test) {
+    const actual = isPreToken(p) ? 0 : 1;
+    const pred = oddsFor(p, fit, asOf).odds;
+    sqErrors.push((pred - actual) ** 2);
+    baselineSqErrors.push((globalRate - actual) ** 2);
+    const noise = (fnv1a(`${ODDS_HOLDOUT_SEED}:noise:${p.slug}`) % 1000) / 1000;
+    noiseSqErrors.push((noise - actual) ** 2);
+  }
+  const mean = (xs: number[]): number | null =>
+    xs.length === 0 ? null : xs.reduce((a, b) => a + b, 0) / xs.length;
+  const round3 = (x: number | null): number | null =>
+    x === null ? null : Math.round(x * 1000) / 1000;
+  return {
+    half: {
+      fit_n: fit.length,
+      test_n: test.length,
+      brier: round3(mean(sqErrors)),
+      baseline_brier: round3(mean(baselineSqErrors)),
+      noise_brier: round3(mean(noiseSqErrors)),
+    },
+    sqErrors,
+    baselineSqErrors,
+    noiseSqErrors,
+  };
+}
+
+/**
+ * The holdout validation of the launch odds: split all snapshot protocols into two seeded
+ * halves, fit the band rates on one half and score them on the other, then swap. The verdict is
+ * computed from the numbers, not written by hand, and says plainly whether the band rates beat
+ * the single global rate and whether the noise control scores worse.
+ */
+export function validateOdds(snapshot: Snapshot): OddsValidation {
+  const a: SnapshotProtocol[] = [];
+  const b: SnapshotProtocol[] = [];
+  for (const p of snapshot.protocols) {
+    (fnv1a(`${ODDS_HOLDOUT_SEED}:${p.slug}`) % 2 === 0 ? a : b).push(p);
+  }
+  const r1 = oddsHoldoutRun(a, b, snapshot.as_of);
+  const r2 = oddsHoldoutRun(b, a, snapshot.as_of);
+  const mean = (xs: number[]): number | null =>
+    xs.length === 0 ? null : xs.reduce((s, x) => s + x, 0) / xs.length;
+  const pooled = mean([...r1.sqErrors, ...r2.sqErrors]);
+  const pooledBaseline = mean([...r1.baselineSqErrors, ...r2.baselineSqErrors]);
+  const pooledNoise = mean([...r1.noiseSqErrors, ...r2.noiseSqErrors]);
+  const round3 = (x: number | null): number | null =>
+    x === null ? null : Math.round(x * 1000) / 1000;
+  const verdict =
+    pooled !== null && pooledBaseline !== null && pooledNoise !== null
+      ? `Held out twice on ${snapshot.protocols.length} protocols (seeded split), scored as a base-rate calibration: the band-rate launch odds score a Brier ${pooled.toFixed(3)} against the single global rate's ${pooledBaseline.toFixed(3)} and a random guess's ${pooledNoise.toFixed(3)}. The band rates ${pooled < pooledBaseline ? 'beat' : 'do not clearly beat'} the single global rate, and the random guess scores ${pooledNoise > pooled ? 'worse, so the test can tell a real signal from noise' : 'no worse, so this test cannot tell a real signal from noise'}.`
+      : 'Held out twice: too few protocols to measure the launch odds.';
+  return {
+    seed: ODDS_HOLDOUT_SEED,
+    halves: [r1.half, r2.half],
+    pooled_brier: round3(pooled),
+    pooled_baseline_brier: round3(pooledBaseline),
+    pooled_noise_brier: round3(pooledNoise),
+    verdict,
   };
 }
 
@@ -1015,7 +1142,7 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
  * swapped. Amounts scale with the protocol's TVL; hold times are longer for younger protocols.
  * Every step is derived from the protocol's own record (category, chains, TVL, age), never from a
  * hand-written list of names, so the same plan shape fits any protocol the snapshot names.
- * farmSteps() wraps this with a protocol-specific opener and three closing checks, for ten steps.
+ * farmSteps() wraps this with a protocol-specific opener and four closing checks, for eleven steps.
  */
 function farmStepsBase(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
@@ -1280,9 +1407,9 @@ function compactUsd(n: number): string {
 }
 
 /**
- * A protocol's farm plan: ten steps. The opener names the protocol's own record — its chain, its
+ * A protocol's farm plan: eleven steps. The opener names the protocol's own record — its chain, its
  * TVL, how many chains it runs on — so no two protocols open the same way; the six family steps
- * carry the mechanics; the three closing checks (verify, compare, exit) are the same shape for
+ * carry the mechanics; the four closing checks (verify, compare, exit, re-check) are the same shape for
  * every family but name the family's own numbers. Every step stays 20–600 characters.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
@@ -1297,7 +1424,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   return [opener, ...farmStepsBase(p, age), ...farmStepsExtra(p, chain, name)];
 }
 
-/** The three closing checks of a farm plan: verify the backing, compare the return, plan the exit. */
+/** The four closing checks of a farm plan: verify the backing, compare the return, plan the exit, re-check the assumption that would undo the plan. */
 function farmStepsExtra(
   p: SnapshotProtocol,
   chain: string,
@@ -1322,6 +1449,11 @@ function farmStepsExtra(
           cost: 'no fee',
           time: '5 minutes',
         },
+        {
+          text: `Confirm a small redemption actually settles: redeem a little, check the cash lands in the stated days, and only then let the position grow.`,
+          cost: 'about $2 of gas to test',
+          time: '15 minutes',
+        },
       ];
     case 'dex':
       return [
@@ -1339,6 +1471,11 @@ function farmStepsExtra(
           text: `Claim the gauge or bribe rewards only when the gas is cheaper than the rewards, and fold them back into the same pool.`,
           cost: 'about $2 of gas to claim',
           time: '10 minutes a week',
+        },
+        {
+          text: `Check the pool's total value locked trend over the last month on ${chain} — a shrinking pool pays less in fees and exits worse.`,
+          cost: 'no fee to check',
+          time: '10 minutes',
         },
       ];
     case 'allocator':
@@ -1358,6 +1495,11 @@ function farmStepsExtra(
           cost: 'about $2 of gas to test',
           time: '15 minutes',
         },
+        {
+          text: `Check the vault's total value locked trend over the last month — a shrinking vault pays less yield and exits worse.`,
+          cost: 'no fee to check',
+          time: '10 minutes',
+        },
       ];
     case 'lending':
       return [
@@ -1375,6 +1517,11 @@ function farmStepsExtra(
           text: `Claim the supply rewards only when the gas is cheaper than the rewards, and fold them back into the collateral.`,
           cost: 'about $2 of gas to claim',
           time: '10 minutes a week',
+        },
+        {
+          text: `Re-check the liquidation threshold after any parameter vote: a changed threshold moves your liquidation line without moving your position.`,
+          cost: 'no fee to check',
+          time: '10 minutes',
         },
       ];
     case 'staking':
@@ -1394,6 +1541,11 @@ function farmStepsExtra(
           cost: 'about $2 of gas to move',
           time: '15 minutes a month',
         },
+        {
+          text: `Confirm the unbonding period in writing before you stake more: a longer queue turns a planned exit into a wait.`,
+          cost: 'no fee to check',
+          time: '5 minutes',
+        },
       ];
     case 'stable':
       return [
@@ -1412,6 +1564,11 @@ function farmStepsExtra(
           cost: 'no fee to check',
           time: '15 minutes a month',
         },
+        {
+          text: `Check the backing attestation's date, not just its existence — an attestation months old is not proof the backing is there now.`,
+          cost: 'no fee to check',
+          time: '10 minutes',
+        },
       ];
     default:
       return [
@@ -1429,6 +1586,11 @@ function farmStepsExtra(
           text: `Test the exit path with a tiny amount before the position grows — one withdrawal proves the route works.`,
           cost: 'about $2 of gas to test',
           time: '15 minutes',
+        },
+        {
+          text: `Write down the one on-chain check that would make you leave — a paused contract, a changed fee, a missed snapshot — and check it every week.`,
+          cost: 'no fee',
+          time: '5 minutes',
         },
       ];
   }
@@ -1495,6 +1657,7 @@ export function buildRadar(
   const live = liveRows(snapshot);
   const multiples = buildMultiples(snapshot, model);
   const validation = validateModel(snapshot, model);
+  const oddsValidation = validateOdds(snapshot);
   const lanes = accountLanes(snapshot, board, live);
   const shelvedTotal = lanes.shelved.reduce((s, l) => s + l.count, 0);
   if (lanes.ranked + lanes.live_shown + lanes.live_other + shelvedTotal !== lanes.total) {
@@ -1515,6 +1678,7 @@ export function buildRadar(
     live_size: live.length,
     global_multiple: multiples.global,
     validation,
+    odds_validation: oddsValidation,
     lanes,
     rows: board.map((r) => radarRow(r, snapshot.watchlist.includes(r.slug))),
     live,
